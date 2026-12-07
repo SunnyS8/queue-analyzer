@@ -1,0 +1,94 @@
+-- Тестовое задание «Спутник» / ведущий аналитик. Александра Сарычева.
+-- Логика объединения и выборки, воспроизведённая в Power Query (лист «Данные»).
+-- Имена таблиц = имена файлов, имена полей = имена столбцов.
+-- Префиксы: scq = store_checkout_queues, ss = store_stores.
+-- Примечание: в файле store_checkout_queues столбец кассы назван checkout_id1,
+-- а в итоговой таблице по заданию поле называется checkout_id — поэтому алиас.
+
+SELECT
+    scq.checks_number,
+    ss.store_id,
+    scq.employees_id,
+    scq.quantity,
+    scq.selling_price,
+    scq.checkout_id1        AS checkout_id,
+    scq.start_operation_dt,
+    scq.end_operation_dt
+FROM store_checkout_queues AS scq
+INNER JOIN store_stores AS ss
+        ON scq.store_uuid = ss.store_uuid
+WHERE ss.store_id IN (98451680, 12864064)
+ORDER BY ss.store_id, scq.start_operation_dt;
+
+-- =====================================================================
+-- ДОПОЛНИТЕЛЬНО (не требовалось заданием, но по сути задачи):
+-- периоды, когда на кассах есть очередь.
+-- Определение: очередь = все кассы магазина, работавшие в этот день,
+-- заняты одновременно (новый покупатель вынужден ждать).
+-- Алгоритм: разворот чеков в события (начало +1 / конец -1),
+-- бегущая сумма = число занятых касс в каждый момент, порог = число
+-- открытых касс в день. Диалект — PostgreSQL.
+-- =====================================================================
+
+WITH ev AS (
+    SELECT ss.store_id,
+           scq.checkout_id1,
+           scq.start_operation_dt AS ts,
+           1                      AS delta
+    FROM store_checkout_queues AS scq
+    INNER JOIN store_stores AS ss ON scq.store_uuid = ss.store_uuid
+    WHERE ss.store_id IN (98451680, 12864064)
+
+    UNION ALL
+
+    SELECT ss.store_id,
+           scq.checkout_id1,
+           scq.end_operation_dt,
+           -1
+    FROM store_checkout_queues AS scq
+    INNER JOIN store_stores AS ss ON scq.store_uuid = ss.store_uuid
+    WHERE ss.store_id IN (98451680, 12864064)
+),
+daily_open AS (                       -- открытые кассы в день
+    SELECT store_id,
+           CAST(ts AS DATE)           AS d,
+           COUNT(DISTINCT checkout_id1) AS open_tills
+    FROM ev
+    WHERE delta = 1
+    GROUP BY store_id, CAST(ts AS DATE)
+),
+running AS (                          -- бегущая сумма: занято касс в момент ts
+    SELECT store_id,
+           ts,
+           SUM(delta) OVER (PARTITION BY store_id
+                            ORDER BY ts, delta
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS busy_tills
+    FROM ev
+),
+state AS (
+    SELECT r.store_id,
+           r.ts,
+           r.busy_tills,
+           o.open_tills,
+           CASE WHEN r.busy_tills >= o.open_tills THEN 1 ELSE 0 END AS in_queue
+    FROM running AS r
+    JOIN daily_open AS o
+      ON o.store_id = r.store_id
+     AND o.d = CAST(r.ts AS DATE)
+),
+islands AS (                          -- группируем подряд идущие события с одинаковым флагом
+    SELECT store_id,
+           ts,
+           in_queue,
+           ts - make_interval(secs => ROW_NUMBER() OVER (PARTITION BY store_id, in_queue
+                                                          ORDER BY ts)) AS grp
+    FROM state
+)
+SELECT store_id,
+       MIN(ts) AS queue_start,
+       MAX(ts) AS queue_end,
+       MAX(ts) - MIN(ts) AS queue_duration
+FROM islands
+WHERE in_queue = 1
+GROUP BY store_id, grp
+ORDER BY store_id, queue_start;

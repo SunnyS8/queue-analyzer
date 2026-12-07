@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+output/*.xlsx
+/queue_analyzer.pdf
+/queue_analyzer.txt
+/queue_analyzer.zip
